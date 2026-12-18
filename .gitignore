@@ -5,3 +5,5 @@
 
 /gateway/target/
 /dist/
+/android/build/
+/android/rust/target/

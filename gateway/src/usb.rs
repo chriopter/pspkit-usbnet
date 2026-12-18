@@ -140,6 +140,9 @@ pub struct Bus {
     held: Mutex<Vec<(Place, String)>>,
     /// The last reason for not having a device, so each is logged once.
     last_problem: Mutex<Option<OpenError>>,
+    /// Android: no bus to search, the PSP comes as a file descriptor that
+    /// the system opened for us (`attach`). The next one waits here.
+    external: Option<Mutex<Option<i32>>>,
 }
 
 impl Bus {
@@ -151,7 +154,33 @@ impl Bus {
                 None
             }
         };
-        Bus { ctx, held: Mutex::new(Vec::new()), last_problem: Mutex::new(None) }
+        Bus { ctx, held: Mutex::new(Vec::new()), last_problem: Mutex::new(None), external: None }
+    }
+
+    /// A bus that is not searched: the PSP is handed over as an open file
+    /// descriptor (Android's UsbDeviceConnection, or Termux's termux-usb).
+    #[cfg(unix)]
+    pub fn external() -> Bus {
+        if let Err(e) = rusb::disable_device_discovery() {
+            logln!("usb: cannot switch off libusb's device search: {e}");
+        }
+        let mut bus = Bus::new();
+        bus.external = Some(Mutex::new(None));
+        bus
+    }
+
+    /// The PSP's file descriptor, for an external bus; taken by the next
+    /// attempt to open a device.
+    pub fn attach(&self, fd: i32) {
+        if let Some(next) = &self.external {
+            *next.lock().unwrap() = Some(fd);
+            *self.last_problem.lock().unwrap() = None;
+            logln!("usb: device handed over (file descriptor {fd})");
+        }
+    }
+
+    pub fn is_external(&self) -> bool {
+        self.external.is_some()
     }
 
     /// Whether libusb started.
@@ -282,6 +311,25 @@ impl UsbConn {
         // The list is taken under the lock too: libusb on Windows does not
         // survive several threads listing devices at the same time.
         let mut held = bus.held.lock().unwrap();
+        #[cfg(unix)]
+        if let Some(next) = &bus.external {
+            let Some(fd) = next.lock().unwrap().take() else { return Err(OpenError::Absent) };
+            // SAFETY: the descriptor is an open usbfs device, ours from here on.
+            let handle = unsafe { ctx.open_device_with_fd(fd) }
+                .map_err(|e| fail(&format!("open file descriptor {fd}"), e))?;
+            let dev = handle.device();
+            let dd = dev.device_descriptor().map_err(|e| fail("read the device descriptor", e))?;
+            if dd.vendor_id() != VENDOR_ID || dd.product_id() != PRODUCT_ID {
+                return Err(OpenError::Failed(format!(
+                    "the device handed over is {:04x}:{:04x}, not a PSP ({VENDOR_ID:04x}:{PRODUCT_ID:04x})",
+                    dd.vendor_id(),
+                    dd.product_id()
+                )));
+            }
+            let Some(found) = usbnet_interface(&dev) else { return Err(OpenError::NoInterface) };
+            let place: Place = (dev.bus_number(), vec![dev.address()]);
+            return Self::take(bus, &mut held, &dev, place, found, handle, fail);
+        }
         let devices = ctx.devices().map_err(|e| fail("listing devices", e))?;
         let mut result = OpenError::Absent;
         for dev in devices.iter() {
@@ -311,9 +359,35 @@ impl UsbConn {
                     continue;
                 }
             };
+            match Self::take(bus, &mut held, &dev, place, found, handle, fail) {
+                Ok(c) => return Ok(c),
+                Err(e) => result = e,
+            }
+        }
+        // A PSP alone on the bus without a driver is not in libusb's list.
+        if result == OpenError::Absent && crate::access::driverless() {
+            result = OpenError::Denied;
+        }
+        Err(result)
+    }
+
+    /// Claims the usbnet interface of an opened device and starts its writer.
+    fn take(
+        bus: &Arc<Bus>,
+        held: &mut Vec<(Place, String)>,
+        dev: &rusb::Device<rusb::Context>,
+        place: Place,
+        found: Found,
+        handle: rusb::DeviceHandle<rusb::Context>,
+        fail: impl Fn(&str, rusb::Error) -> OpenError,
+    ) -> Result<UsbConn, OpenError> {
+        {
+            // Android: a kernel driver (rndis, cdc) may sit on it.
+            if bus.is_external() {
+                let _ = handle.set_auto_detach_kernel_driver(true);
+            }
             if let Err(e) = handle.claim_interface(found.interface) {
-                result = fail("claim interface", e);
-                continue;
+                return Err(fail("claim interface", e));
             }
             // Asked once, here; a PSP that does not answer has no model.
             let told = found.string.and_then(|i| handle.read_string_descriptor_ascii(i).ok());
@@ -327,7 +401,7 @@ impl UsbConn {
                 let (ep_out, max_packet) = (found.ep_out, found.max_packet);
                 std::thread::spawn(move || writer(&handle, &tx, ep_out, max_packet))
             };
-            return Ok(UsbConn {
+            Ok(UsbConn {
                 handle,
                 tx,
                 writer: Mutex::new(Some(writer)),
@@ -340,13 +414,8 @@ impl UsbConn {
                 told,
                 label,
                 _claim: Claim { bus: bus.clone(), place },
-            });
+            })
         }
-        // A PSP alone on the bus without a driver is not in libusb's list.
-        if result == OpenError::Absent && crate::access::driverless() {
-            result = OpenError::Denied;
-        }
-        Err(result)
     }
 
     /// Gives the interface up now, whoever still holds this connection.
@@ -507,6 +576,9 @@ impl UsbLink {
         if cur.as_ref().is_some_and(|c| Arc::ptr_eq(c, conn)) {
             *cur = None;
             logln!("usb: device lost ({why})");
+            if self.bus.is_external() {
+                logln!("usb: Android hands the PSP over once per plug-in: the app does it again by itself; with termux-usb, start it again");
+            }
             self.label.lock().unwrap().clear();
             // What keeps the next one away is worth saying again.
             *self.bus.last_problem.lock().unwrap() = None;
@@ -543,7 +615,7 @@ impl UsbLink {
                         OpenError::NoInterface => Event::NoInterface,
                         _ => Event::Waiting,
                     });
-                    let denied = e == OpenError::Denied;
+                    let denied = e == OpenError::Denied && !self.bus.is_external();
                     *last = Some(e);
                     drop(last);
                     if denied {

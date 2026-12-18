@@ -584,6 +584,25 @@ fn dns_is_forwarded() {
     psp.unplug();
 }
 
+/// A resolver that never answers (as behind a VPN that blocks DNS to it):
+/// this computer's own resolver answers instead, after DNS_ASK_SYSTEM.
+#[test]
+fn dns_falls_back_to_the_system_resolver() {
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let cfg = Config { resolvers: Some(vec![silent.local_addr().unwrap()]), ..Config::default() };
+    let mut psp = Psp::booted(cfg);
+    let h = udp_socket(&mut psp, 4002);
+    for id in [0x44u8, 0x55] {
+        let mut query = vec![id, id, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        query.extend_from_slice(b"\x09localhost\x00\x00\x01\x00\x01");
+        let answer = udp_exchange(&mut psp, h, GW_IP, 53, &query);
+        assert_eq!(&answer[..4], &[id, id, 0x81, 0x80]);
+        assert_eq!(&answer[answer.len() - 4..], &[127, 0, 0, 1]);
+    }
+    drop(silent);
+    psp.unplug();
+}
+
 #[test]
 fn udp_is_relayed() {
     let server = UdpSocket::bind("127.0.0.1:0").unwrap();

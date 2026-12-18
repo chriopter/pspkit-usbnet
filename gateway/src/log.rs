@@ -15,6 +15,8 @@ const KEPT: usize = 500;
 
 static SHOWN: AtomicBool = AtomicBool::new(true);
 static PAST: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+/// Lines written so far, kept or not.
+static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The name of the PSP a thread works for; empty while there is none. Its
 /// USB link writes it, so it changes with the PSP on the cable.
@@ -68,6 +70,17 @@ pub fn line(text: std::fmt::Arguments) {
         past.pop_front();
     }
     past.push_back(line);
+    WRITTEN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The kept lines from line number `from` on (counting from 0), and the
+/// number of the next line. For a viewer that fetches what is new.
+pub fn since(from: u64) -> (Vec<String>, u64) {
+    let past = PAST.lock().unwrap();
+    let written = WRITTEN.load(Ordering::Relaxed);
+    let first = written - past.len() as u64;
+    let skip = from.saturating_sub(first) as usize;
+    (past.iter().skip(skip).cloned().collect(), written)
 }
 
 #[macro_export]

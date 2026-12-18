@@ -347,9 +347,77 @@ pub fn dns_name(query: &[u8]) -> String {
     if name.is_empty() { "?".into() } else { name }
 }
 
+/// The name of an A query for one name, readable and fit for the system's
+/// resolver; None for anything else.
+pub fn dns_a_question(query: &[u8]) -> Option<String> {
+    if query.len() < 12 || query[2] & 0xF8 != 0 || query[4..6] != [0, 1] {
+        return None; // a response, not a plain query, or not one question
+    }
+    let end = dns_question_end(query)?;
+    if query[end - 4..end] != [0, 1, 0, 1] {
+        return None; // not A, class IN
+    }
+    let name = dns_name(query);
+    let ok = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.';
+    (name.len() <= 253 && name.bytes().all(ok)).then_some(name)
+}
+
+/// Where the first question ends (after its type and class).
+fn dns_question_end(query: &[u8]) -> Option<usize> {
+    let mut at = 12;
+    loop {
+        let len = *query.get(at)? as usize;
+        if len > 63 {
+            return None;
+        }
+        at += 1 + len;
+        if len == 0 {
+            return (at + 4 <= query.len()).then_some(at + 4);
+        }
+    }
+}
+
+/// The answer to an A query (`dns_a_question`): these addresses, or "no
+/// such name" if there are none.
+pub fn dns_a_answer(query: &[u8], addrs: &[Ipv4Addr]) -> Option<Vec<u8>> {
+    let end = dns_question_end(query)?;
+    let mut r = Vec::with_capacity(end + 16 * addrs.len());
+    r.extend_from_slice(&query[..2]);
+    // Response, same opcode and RD, recursion available; rcode 3 if empty.
+    r.push(0x80 | (query[2] & 0x79));
+    r.push(0x80 | if addrs.is_empty() { 3 } else { 0 });
+    r.extend_from_slice(&[0, 1]);
+    r.extend_from_slice(&(addrs.len() as u16).to_be_bytes());
+    r.extend_from_slice(&[0, 0, 0, 0]);
+    r.extend_from_slice(&query[12..end]);
+    for a in addrs {
+        // Name: pointer to the question's; A, IN, 60 s, 4 bytes.
+        r.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+        r.extend_from_slice(&a.octets());
+    }
+    Some(r)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_a_answer_from_the_system() {
+        let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        q.extend_from_slice(b"\x03fj0\x03psp\x03org\x00\x00\x01\x00\x01");
+        assert_eq!(dns_a_question(&q).as_deref(), Some("fj0.psp.org"));
+        let a = dns_a_answer(&q, &[Ipv4Addr::new(1, 2, 3, 4)]).unwrap();
+        assert_eq!(&a[..12], &[0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(&a[12..q.len()], &q[12..]);
+        assert_eq!(&a[q.len()..], &[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+        let none = dns_a_answer(&q, &[]).unwrap();
+        assert_eq!(&none[2..8], &[0x81, 0x83, 0, 1, 0, 0]);
+        let mut aaaa = q.clone();
+        let n = aaaa.len();
+        aaaa[n - 3] = 28;
+        assert_eq!(dns_a_question(&aaaa), None);
+    }
 
     #[test]
     fn udp_round_trip_and_checksums() {

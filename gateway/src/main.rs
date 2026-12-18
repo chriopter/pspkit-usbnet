@@ -43,6 +43,11 @@ Options:
       --dns IP    the nameserver the PSP's DNS queries go to, instead of
                   this computer's (/etc/resolv.conf, else 1.1.1.1); may be
                   given more than once
+      --usb-fd N  Android (Termux): the PSP as a file descriptor opened by
+                  termux-usb, instead of searching the bus:
+                  termux-usb -r -e \"./pspkit-usbnetd --usb-fd\" DEVICE
+                  (DEVICE from termux-usb -l). Also taken from
+                  TERMUX_USB_FD
       --stats     print totals every 10 s, when they changed
       --ping      test mode: ARP for 10.77.0.2, then 5 ICMP echo requests
                   from 10.77.0.1, print the round-trip times and exit (the
@@ -75,6 +80,7 @@ fn main() -> ExitCode {
     let mut cfg = Config::default();
     let mut ping = false;
     let mut verbose = 0;
+    let mut usb_fd: Option<i32> = std::env::var("TERMUX_USB_FD").ok().and_then(|v| v.parse().ok());
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         let Some(arg) = arg.to_str() else {
@@ -86,6 +92,13 @@ fn main() -> ExitCode {
                 Some(ip) => cfg.resolvers.get_or_insert_with(Vec::new).push(SocketAddr::new(ip, 53)),
                 None => {
                     eprintln!("pspkit-usbnetd: --dns needs an IP address");
+                    return ExitCode::from(2);
+                }
+            },
+            "--usb-fd" => match args.next().and_then(|a| a.to_str()?.parse::<i32>().ok()) {
+                Some(fd) if cfg!(unix) => usb_fd = Some(fd),
+                _ => {
+                    eprintln!("pspkit-usbnetd: --usb-fd needs a file descriptor number (Android/Termux only)");
                     return ExitCode::from(2);
                 }
             },
@@ -112,6 +125,11 @@ fn main() -> ExitCode {
         }
     }
 
+    // termux-usb takes the program's stdout (the screen of steps) as its
+    // answer and shows it only at the end: the event log goes to stderr.
+    if usb_fd.is_some() && verbose == 0 {
+        verbose = 1;
+    }
     cfg.verbose = verbose > 1;
     // One gateway per computer: two would take the PSP from each other. The
     // mark is a UDP port on this computer, held as long as this one runs.
@@ -132,13 +150,30 @@ fn main() -> ExitCode {
 
     // The screen of steps, or with -v the event log alone.
     let mut bus = None;
+    let new_bus = || {
+        #[cfg(unix)]
+        if let Some(fd) = usb_fd {
+            let bus = Bus::external();
+            bus.attach(fd);
+            return bus;
+        }
+        Bus::new()
+    };
     if verbose == 0 {
-        cfg.status = ui::start(env!("CARGO_PKG_VERSION"), || bus.insert(Bus::new()).usable());
+        cfg.status = ui::start(env!("CARGO_PKG_VERSION"), || bus.insert(new_bus()).usable());
     }
-    let bus = Arc::new(bus.unwrap_or_default());
+    let bus = Arc::new(bus.unwrap_or_else(new_bus));
     if !bus.usable() {
         log::show(true);
-        eprintln!("pspkit-usbnetd: USB initialization failed; check that this system exposes a USB bus");
+        if std::env::var_os("ANDROID_ROOT").is_some() && usb_fd.is_none() {
+            eprintln!(
+                "pspkit-usbnetd: Android does not let programs search USB. Install Termux:API, then:\n  \
+                 termux-usb -l                      (lists the PSP, e.g. /dev/bus/usb/001/002)\n  \
+                 termux-usb -r -e \"./pspkit-usbnetd --usb-fd\" /dev/bus/usb/001/002"
+            );
+        } else {
+            eprintln!("pspkit-usbnetd: USB initialization failed; check that this system exposes a USB bus");
+        }
         return ExitCode::from(1);
     }
     logln!(
@@ -152,7 +187,9 @@ fn main() -> ExitCode {
     // A gateway of its own for every PSP there may be: each cable is its
     // own LAN, so they share nothing but the bus.
     let (ended, first_end) = channel();
-    for link in 0..LINKS {
+    // A handed-over PSP is the only one.
+    let links = if bus.is_external() { 1 } else { LINKS };
+    for link in 0..links {
         let mut cfg = cfg.clone();
         cfg.status = cfg.status.of(link);
         let link = UsbLink::new(bus.clone(), cfg.status.clone());

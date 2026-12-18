@@ -29,7 +29,8 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{TryRecvError, sync_channel};
+use std::sync::atomic::AtomicUsize;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel, sync_channel};
 use std::time::{Duration, Instant};
 
 mod tcp_relay;
@@ -61,6 +62,11 @@ const TCP_TIMEOUT: Duration = Duration::from_secs(150);
 const UDP_TIMEOUT: Duration = Duration::from_secs(60);
 const DNS_TIMEOUT: Duration = Duration::from_secs(10);
 const DNS_RETRY_OTHER: Duration = Duration::from_millis(1500);
+/// A query the resolvers have not answered by then also goes to this
+/// computer's own resolver (getaddrinfo), which a VPN does not block.
+const DNS_ASK_SYSTEM: Duration = Duration::from_secs(2);
+/// System lookups running at once, at most.
+const SYSTEM_LOOKUPS: usize = 16;
 const WAKE: Token = Token(0);
 
 #[derive(Clone, Debug)]
@@ -235,6 +241,11 @@ struct Flow {
     last: Instant,
     /// Since when a DNS query has been waiting for its answer.
     waiting_since: Option<Instant>,
+    /// DNS: the last query and the name in it; whether this computer's own
+    /// resolver was asked for it.
+    query: Vec<u8>,
+    name: String,
+    asked_system: bool,
 }
 
 impl Flow {
@@ -268,6 +279,12 @@ pub struct Gateway {
     last_print: Option<Instant>,
     tx_error: Option<io::ErrorKind>,
     scratch: Vec<u8>,
+    /// Answers of this computer's own resolver, for a flow.
+    system_tx: Sender<(ConnKey, Vec<u8>)>,
+    system_rx: Receiver<(ConnKey, Vec<u8>)>,
+    system_running: Arc<AtomicUsize>,
+    /// The resolvers did not answer, the system did: it is asked at once.
+    system_dns: bool,
 }
 
 fn is_would_block(e: &io::Error) -> bool {
@@ -280,6 +297,7 @@ impl Gateway {
         let waker = Arc::new(Waker::new(poll.registry(), WAKE)?);
         let start = Instant::now();
         let mut phy = Phy { rx: VecDeque::new(), tx: Vec::new() };
+        let (system_tx, system_rx) = channel();
         let mut ifcfg = smoltcp::iface::Config::new(HardwareAddress::Ip);
         ifcfg.random_seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -311,6 +329,10 @@ impl Gateway {
             last_print: None,
             tx_error: None,
             scratch: vec![0u8; 65536],
+            system_tx,
+            system_rx,
+            system_running: Arc::new(AtomicUsize::new(0)),
+            system_dns: false,
         })
     }
 
@@ -365,6 +387,7 @@ impl Gateway {
                     }
                 }
             }
+            self.system_answers();
             self.service();
             if gone {
                 return Ok(());
@@ -610,6 +633,15 @@ impl Gateway {
         for key in idle {
             self.remove_flow(&key);
         }
+        let slow: Vec<ConnKey> = self
+            .flows
+            .iter()
+            .filter(|(_, f)| f.dns && !f.asked_system && f.waiting_since.is_some_and(|t| now >= t + DNS_ASK_SYSTEM))
+            .map(|(k, _)| *k)
+            .collect();
+        for key in slow {
+            self.ask_system(key);
+        }
 
         if self.stats.dhcp_leases > 0 {
             let open = self.conns.values().filter(|c| c.stream.is_some()).count();
@@ -636,6 +668,9 @@ impl Gateway {
         }
         for f in self.flows.values() {
             sooner(f.expires());
+            if let Some(t) = f.waiting_since.filter(|_| f.dns && !f.asked_system) {
+                sooner(t + DNS_ASK_SYSTEM);
+            }
         }
 
         let mut timeout = next.map(|t| t.saturating_duration_since(Instant::now()));

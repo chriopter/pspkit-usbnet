@@ -1,0 +1,21 @@
+[package]
+name = "pspkit-usbnet-android"
+version = "1.1.0-rc.1"
+edition = "2024"
+description = "The gateway inside the Android app: JNI for io.github.chriopter.usbnet.Native"
+license = "MIT"
+
+[lib]
+name = "pspkit_usbnet"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+pspkit-usbnetd = { path = "../../gateway" }
+jni-sys = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+panic = "abort"

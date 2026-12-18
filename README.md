@@ -80,6 +80,30 @@ If USB access needs permission, the gateway asks for your password through
 
 </details>
 
+<details>
+<summary><b>Android — release candidate, untested</b></summary>
+
+The phone is the gateway; it needs USB host (OTG): an OTG adapter or cable
+between phone and PSP.
+
+**App:** install [`pspkit-usbnet-android-1.1.0-rc.1.apk`](https://github.com/chriopter/pspkit-usbnet/releases/download/v1.1.0-rc.1/pspkit-usbnet-android-1.1.0-rc.1.apk),
+open it, plug the PSP in and allow access. Keep the app open while the PSP is
+online. The event log is on its screen.
+
+**Termux:** Android does not let programs search USB, so the gateway gets the
+PSP from Termux:API (`pkg install termux-api` plus the Termux:API app):
+
+```sh
+curl -fL https://github.com/chriopter/pspkit-usbnet/releases/download/v1.1.0-rc.1/pspkit-usbnetd-linux-aarch64 -o pspkit-usbnetd && chmod +x pspkit-usbnetd
+termux-usb -l
+termux-usb -r -e "./pspkit-usbnetd --usb-fd" /dev/bus/usb/001/002
+```
+
+Use the device path that `termux-usb -l` lists. After replugging the PSP,
+start the last line again.
+
+</details>
+
 **3. PSP, once:** create the connection
 
 Network Settings → Infrastructure Mode → New Connection → Scan → "Hi-Speed USB" → Security: None → save
@@ -126,7 +150,7 @@ The PSP believes it is on Wi-Fi. `usbnet.prx` sits where the WLAN driver would a
 - Windows: the gateway installs the USB driver itself at the first start, Windows asks once for permission (by hand: WinUSB with [Zadig](https://zadig.akeo.ie))
 - The PC is a gateway with NAT, like a home router
 - One gateway serves up to four PSPs at once, each on its own cable
-- DNS is the PC's; `--dns IP` picks another server, or set one in the connection on the PSP
+- DNS is the PC's; `--dns IP` picks another server, or set one in the connection on the PSP. If that server does not answer (a VPN such as Mullvad blocks DNS to other servers), the gateway asks the PC's own resolver after 2 s and from then on at once; the event log says so
 - The connection is an ordinary saved one: edit or delete it like any other
 - USB is only taken while connected
 - Hold START at power-on to start without plugins

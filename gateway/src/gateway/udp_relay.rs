@@ -123,8 +123,9 @@ impl Gateway {
             });
             match made {
                 Ok(sock) => {
+                    let name = if dns { packet::dns_name(payload) } else { String::new() };
                     if dns {
-                        logln!("dns: {client} asks for {}", packet::dns_name(payload));
+                        logln!("dns: {client} asks for {name}");
                     } else {
                         let port = sock.local_addr().map_or(0, |a| a.port());
                         logln!("udp: {client} opens port {port} of this computer");
@@ -140,6 +141,9 @@ impl Gateway {
                         seen: Vec::new(),
                         last: now,
                         waiting_since: None,
+                        query: Vec::new(),
+                        name,
+                        asked_system: false,
                     };
                     self.flows.insert(key, flow);
                 }
@@ -163,8 +167,13 @@ impl Gateway {
                     flow.waiting_since = Some(now);
                 }
                 Some(_) => {}
-                None => flow.waiting_since = Some(now),
+                None => {
+                    // A new query: the system has not been asked for it.
+                    flow.waiting_since = Some(now);
+                    flow.asked_system = false;
+                }
             }
+            flow.query = payload.to_vec();
             flow.sock.send(payload)
         } else {
             if !flow.seen.contains(&dst) && flow.seen.len() < 64 {
@@ -178,13 +187,97 @@ impl Gateway {
                 flow.sent += 1;
                 self.stats.udp_out += 1;
             }
+            Err(e) if dns && flow.sent == 0 => {
+                // The first query of a flow could not be sent: say why, once.
+                logln!("dns: cannot send to {}: {e}", flow.targets[flow.target]);
+            }
             Err(e) => {
                 if self.cfg.verbose {
                     logln!("udp: {client} -> {dst}: {e}");
                 }
             }
         }
+        if dns && self.system_dns && !self.flows[&key].asked_system {
+            self.ask_system(key);
+        }
         true
+    }
+
+    /// Asks this computer's own resolver for the name in a flow's query, in
+    /// a thread of its own; the answer comes back through `system_answers`.
+    pub(super) fn ask_system(&mut self, key: ConnKey) {
+        let Some(flow) = self.flows.get_mut(&key) else { return };
+        flow.asked_system = true;
+        let query = flow.query.clone();
+        let Some(name) = packet::dns_a_question(&query) else { return };
+        if self.system_running.load(Ordering::SeqCst) >= SYSTEM_LOOKUPS {
+            return;
+        }
+        if !self.system_dns {
+            let to: Vec<String> = flow.targets.iter().map(|t| t.to_string()).collect();
+            logln!("dns: no answer for {name} from {} yet, asking this computer's own resolver", to.join(", "));
+        }
+        let (tx, waker, running) = (self.system_tx.clone(), self.waker.clone(), self.system_running.clone());
+        running.fetch_add(1, Ordering::SeqCst);
+        let label = log::label();
+        let spawned = std::thread::Builder::new().name("dns-system".into()).spawn(move || {
+            log::set_label(label);
+            use std::net::ToSocketAddrs;
+            let answer = match (name.as_str(), 0).to_socket_addrs() {
+                Ok(addrs) => {
+                    let mut v4: Vec<Ipv4Addr> = Vec::new();
+                    for a in addrs {
+                        if let IpAddr::V4(ip) = a.ip()
+                            && !v4.contains(&ip)
+                        {
+                            v4.push(ip);
+                        }
+                    }
+                    packet::dns_a_answer(&query, &v4)
+                }
+                Err(e) => {
+                    logln!("dns: this computer cannot resolve {name} either: {e}");
+                    None
+                }
+            };
+            if let Some(a) = answer {
+                let _ = tx.send((key, a));
+                let _ = waker.wake();
+            }
+            running.fetch_sub(1, Ordering::SeqCst);
+        });
+        if spawned.is_err() {
+            self.system_running.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// What this computer's own resolver answered goes to the PSP.
+    pub(super) fn system_answers(&mut self) {
+        while let Ok((key, answer)) = self.system_rx.try_recv() {
+            let (client, from) = key;
+            match self.flows.get_mut(&key) {
+                // Answered already, by a resolver: the PSP has its address.
+                Some(flow) if flow.waiting_since.is_none() && flow.got > 0 => continue,
+                Some(flow) => {
+                    flow.waiting_since = None;
+                    flow.got += 1;
+                }
+                None => continue,
+            }
+            if !self.system_dns {
+                self.system_dns = true;
+                logln!(
+                    "dns: this computer's own resolver answers where {} does not; it is asked at once from now on \
+                     (a VPN or firewall may block DNS to the others; --dns IP picks another)",
+                    self.resolvers().iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ")
+                );
+            }
+            self.stats.dns_answers += 1;
+            self.stats.udp_in += 1;
+            let mac = self.client_mac.unwrap_or(BROADCAST_MAC);
+            let frame = packet::build_udp(&mac, &self.cfg.gateway_mac, from, client, &answer);
+            self.emit(&frame);
+        }
     }
 
     pub(super) fn remove_flow(&mut self, key: &ConnKey) {
@@ -192,6 +285,15 @@ impl Gateway {
             self.tokens.remove(&flow.token);
             if !flow.dns {
                 logln!("udp: {} closed: {} datagrams out, {} in", key.0, flow.sent, flow.got);
+            } else if flow.got == 0 {
+                let to: Vec<String> = flow.targets.iter().map(|t| t.to_string()).collect();
+                logln!(
+                    "dns: {} went unanswered ({} queries to {}{})",
+                    flow.name,
+                    flow.sent,
+                    to.join(", "),
+                    if flow.asked_system { ", and this computer's own resolver" } else { "" }
+                );
             }
         }
     }
