@@ -8,7 +8,7 @@
     <application
         android:label="PSP USBNet"
         android:icon="@mipmap/icon"
-        android:theme="@android:style/Theme.DeviceDefault"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:allowBackup="false">
         <activity
             android:name=".MainActivity"
